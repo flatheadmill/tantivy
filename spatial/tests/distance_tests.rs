@@ -269,6 +269,38 @@ impl Fixture {
                         self.max_doc,
                         &mut stats,
                     );
+                    if first_only && walk == DistanceWalk::Occupied {
+                        let bound_first = Distance::any_within_with_walk(
+                            set.clone(),
+                            meters / EARTH_RADIUS,
+                            CovererOptions::default(),
+                            walk,
+                        )
+                        .without_leaf_precheck();
+                        let mut checked = DistanceStats::default();
+                        let other = bound_first.search_with_stats(
+                            &reader,
+                            terms_filter,
+                            &mut resolver,
+                            self.max_doc,
+                            &mut checked,
+                        );
+                        assert_eq!(other.len(), hits.len());
+                        for doc in 0..self.max_doc {
+                            assert_eq!(other.contains(doc), hits.contains(doc));
+                        }
+                        let c = &checked.occupied;
+                        assert_eq!(c.precheck_sidecar_refs, 0);
+                        assert_eq!(c.boundary_rejected_ranges, c.rejected_without_payload);
+                    }
+                    let c = &stats.occupied;
+                    assert_eq!(
+                        c.boundary_rejected_ranges,
+                        c.rejected_without_payload
+                            + c.rejected_after_sidecar
+                            + c.rejected_after_leaf_decode
+                    );
+                    assert!(c.occupied_roots_rejected <= c.occupied_roots_visited);
                     assert_eq!(diagnostic.len(), hits.len());
                     for doc in 0..self.max_doc {
                         assert_eq!(diagnostic.contains(doc), hits.contains(doc));

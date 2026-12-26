@@ -91,6 +91,15 @@ pub struct DistancePhaseStats {
     /// Included in documents_added.
     pub bulk_documents_added: u64,
     pub boundary_rejected_ranges: u64,
+    /// Nonempty face-directory ranges popped by the occupied walk.
+    pub occupied_roots_visited: u64,
+    pub occupied_roots_rejected: u64,
+    /// Rejected range decisions, classified by *stored* payload access in that
+    /// range visit only. Directory probes and query geometry are not payload;
+    /// earlier containment/covering work in the same segment is not erased.
+    pub rejected_without_payload: u64,
+    pub rejected_after_sidecar: u64,
+    pub rejected_after_leaf_decode: u64,
     pub rejected_positions: u64,
     pub range_splits: u64,
     /// Stored leaves checked before testing the spatial bound.
@@ -294,6 +303,7 @@ pub struct Distance<S: Surface> {
     query_tree: Option<QueryTree>,
     max_distance: Option<S1ChordAngle>,
     first_only: bool,
+    leaf_precheck: bool,
 }
 
 impl<S: Surface> Distance<S> {
@@ -405,14 +415,33 @@ impl<S: Surface> Distance<S> {
             query_tree,
             max_distance,
             first_only: false,
+            leaf_precheck: true,
         }
     }
 
     /// Build a distance query that stops after the first matching document.
     pub fn any_within(set: GeometrySet<S>, max_distance: f64, options: CovererOptions) -> Self {
-        let mut query = Self::new(set, max_distance, options);
+        Self::any_within_with_walk(set, max_distance, options, DistanceWalk::Flood)
+    }
+
+    /// First-witness semantics with an explicitly selected traversal.
+    pub fn any_within_with_walk(
+        set: GeometrySet<S>,
+        max_distance: f64,
+        options: CovererOptions,
+        walk: DistanceWalk,
+    ) -> Self {
+        let mut query = Self::new_with_walk(set, max_distance, options, walk);
         query.first_only = true;
         query
+    }
+
+    /// Experimental control: omit the occupied singleton's early all-settled
+    /// probe. Accepted/ambiguous ranges still use the ordinary mask and exact
+    /// geometry path. No result is inferred from skipping this optimization.
+    pub fn without_leaf_precheck(mut self) -> Self {
+        self.leaf_precheck = false;
+        self
     }
 
     fn edge(&self, id: u32) -> (S::Point, S::Point) {
@@ -803,6 +832,7 @@ impl<S: Surface> Distance<S> {
                     end,
                     range_cell(reader, start, end),
                     tree.roots.clone(),
+                    true,
                 ));
             } else if RECORD {
                 stats.empty_lookups += 1;
@@ -816,13 +846,21 @@ impl<S: Surface> Distance<S> {
             (xyz(&a), xyz(&b))
         };
         let mut query_edges = Vec::new();
-        while let Some((start, end, cell, query_nodes)) = pending.pop() {
+        while let Some((start, end, cell, query_nodes, is_root)) = pending.pop() {
             if RECORD {
                 stats.queue_pops += 1;
             }
             let singleton = end - start == 1;
             let mut leaf = None;
-            if singleton {
+            if RECORD && is_root {
+                stats.occupied_roots_visited += 1;
+            }
+            let before = if RECORD {
+                stats.precheck_sidecar_refs
+            } else {
+                0
+            };
+            if singleton && self.leaf_precheck {
                 if RECORD {
                     stats.leaf_prechecks += 1;
                 }
@@ -877,6 +915,14 @@ impl<S: Surface> Distance<S> {
                     if !has_polygons || !self.contains(&S::cell_center(cell)) {
                         if RECORD {
                             stats.boundary_rejected_ranges += 1;
+                            stats.occupied_roots_rejected += u64::from(is_root);
+                            if leaf.is_some() {
+                                stats.rejected_after_leaf_decode += 1;
+                            } else if stats.precheck_sidecar_refs != before {
+                                stats.rejected_after_sidecar += 1;
+                            } else {
+                                stats.rejected_without_payload += 1;
+                            }
                             stats.rejected_positions += u64::from(end - start);
                             stats.rejected_range_levels[cell.level() as usize] += 1;
                             stats.rejected_leaves += u64::from(singleton);
@@ -941,7 +987,7 @@ impl<S: Surface> Distance<S> {
                         assert!(child_end - child_start < end - start);
                         let child_cell = range_cell(reader, child_start, child_end);
                         assert!(cell.child(pos as i32).contains(child_cell));
-                        pending.push((child_start, child_end, child_cell, retained.clone()));
+                        pending.push((child_start, child_end, child_cell, retained.clone(), false));
                     } else if RECORD {
                         stats.empty_lookups += 1;
                     }
