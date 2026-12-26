@@ -270,6 +270,31 @@ impl Fixture {
                         &mut stats,
                     );
                     if first_only && walk == DistanceWalk::Occupied {
+                        if meters > 0.0 {
+                            let deferred = query.search_occupied_first_walk(
+                                &reader,
+                                terms_filter,
+                                &mut resolver,
+                                self.max_doc,
+                            );
+                            let mut work = DistanceStats::default();
+                            let profiled = query.search_occupied_first_walk_with_stats(
+                                &reader,
+                                terms_filter,
+                                &mut resolver,
+                                self.max_doc,
+                                &mut work,
+                            );
+                            // The first live witness may change, but not existence.
+                            assert_eq!(deferred.len(), usize::from(!expected.is_empty()));
+                            assert_eq!(profiled.len(), deferred.len());
+                            for doc in 0..self.max_doc {
+                                assert_eq!(profiled.contains(doc), deferred.contains(doc));
+                                if deferred.contains(doc) {
+                                    assert!(expected.contains(&doc));
+                                }
+                            }
+                        }
                         let bound_first = Distance::any_within_with_walk(
                             set.clone(),
                             meters / EARTH_RADIUS,
@@ -1866,4 +1891,51 @@ fn test_occupied_first_live_document_in_an_interior_face() {
     assert_eq!(hits.len(), expected.len());
     assert!(expected.iter().all(|&doc| hits.contains(doc)));
     assert_eq!(stats.occupied.interior_documents_added, 48);
+}
+
+#[test]
+fn occupied_first_walk_retains_complete_polygon_fallback_and_filter() {
+    // The query point is strictly inside doc 0 and far from its boundary;
+    // doc 1 is a nearby point excluded by the mask. A walk miss, or a failed
+    // containment test in the other direction, cannot disprove doc 0.
+    let fixture = Fixture::new(&[
+        square(0., 0., 8.),
+        Geometry::Point([0., 0.]),
+        Geometry::Point([40., 40.]),
+    ]);
+    let q = Distance::any_within_with_walk(
+        to_geometry_set(&Geometry::Point([0., 0.]).project::<Sphere>(), 0),
+        1. / EARTH_RADIUS,
+        CovererOptions::default(),
+        DistanceWalk::Occupied,
+    );
+    let cells = CellIndexReader::open_with_doc_ids(&fixture.cells, &fixture.doc_ids).unwrap();
+    for (id, want) in [(0, true), (1, true), (2, false)] {
+        let mut filter = BitSet::with_max_value(fixture.max_doc);
+        filter.insert(id);
+        let mut resolver =
+            EdgeResolver::new(vec![EdgeReader::<Sphere>::open(&fixture.edges).unwrap()]);
+        let mut stats = DistanceStats::default();
+        let s = q.search_occupied_first_walk_with_stats(
+            &cells,
+            Some(&filter),
+            &mut resolver,
+            fixture.max_doc,
+            &mut stats,
+        );
+        assert_eq!(s.contains(id), want);
+        assert_eq!(s.len(), u32::from(want) as usize);
+        assert!(stats.occupied.occupied_roots_visited > 0);
+        let baseline = q.search(&cells, Some(&filter), &mut resolver, fixture.max_doc);
+        assert_eq!(baseline.contains(id), want);
+        let bare =
+            q.search_occupied_first_walk(&cells, Some(&filter), &mut resolver, fixture.max_doc);
+        assert_eq!(bare.contains(id), want);
+        if id == 0 {
+            assert!(stats.containment.complete_member_contains_tests > 0);
+        }
+        if id == 1 {
+            assert_eq!(stats.containment.point_lookups, 0);
+        }
+    }
 }

@@ -474,7 +474,7 @@ impl<S: Surface> Distance<S> {
         edge_resolver: &mut EdgeResolver<'a, S>,
         max_doc: u32,
     ) -> BitSet {
-        self.search_inner::<false>(
+        self.search_inner::<false, false>(
             reader,
             terms_filter,
             edge_resolver,
@@ -495,7 +495,48 @@ impl<S: Surface> Distance<S> {
     ) -> BitSet {
         assert_eq!(S::DIMENSIONS, 3, "distance diagnostics require Sphere");
         *stats = DistanceStats::default();
-        self.search_inner::<true>(reader, terms_filter, edge_resolver, max_doc, stats)
+        self.search_inner::<true, false>(reader, terms_filter, edge_resolver, max_doc, stats)
+    }
+
+    /// Experiment: on an Occupied First query, seek a positive witness before
+    /// testing whether a complete stored polygon contains a query vertex.
+    /// A walk miss is not a negative proof; the complete containment pass remains.
+    /// A different eligible witness can be returned. Do not use for All searches.
+    ///
+    /// # Panics
+    /// Requires a positive-distance, Occupied, first-witness query.
+    pub fn search_occupied_first_walk<'a>(
+        &self,
+        reader: &'a CellIndexReader<'a>,
+        filter: Option<&BitSet>,
+        edges: &mut EdgeResolver<'a, S>,
+        max_doc: u32,
+    ) -> BitSet {
+        assert!(self.first_only && self.query_tree.is_some());
+        self.search_inner::<false, true>(
+            reader,
+            filter,
+            edges,
+            max_doc,
+            &mut DistanceStats::default(),
+        )
+    }
+
+    /// Diagnostic counterpart to [Self::search_occupied_first_walk].
+    ///
+    /// # Panics
+    /// Requires a positive-distance, Occupied, first-witness query.
+    pub fn search_occupied_first_walk_with_stats<'a>(
+        &self,
+        reader: &'a CellIndexReader<'a>,
+        filter: Option<&BitSet>,
+        edges: &mut EdgeResolver<'a, S>,
+        max_doc: u32,
+        stats: &mut DistanceStats,
+    ) -> BitSet {
+        assert!(self.first_only && self.query_tree.is_some());
+        *stats = DistanceStats::default();
+        self.search_inner::<true, true>(reader, filter, edges, max_doc, stats)
     }
 
     /// Uniform boundary level and seed count, when positive distance uses the flood.
@@ -519,7 +560,7 @@ impl<S: Surface> Distance<S> {
         self.query_tree.as_ref().map(|tree| &tree.leaf_levels)
     }
 
-    fn search_inner<'a, const RECORD: bool>(
+    fn search_inner<'a, const RECORD: bool, const WITNESS_WALK_FIRST: bool>(
         &self,
         reader: &'a CellIndexReader<'a>,
         terms_filter: Option<&BitSet>,
@@ -564,19 +605,24 @@ impl<S: Surface> Distance<S> {
             };
 
         // A polygon query can accept interior ranges and settle large stored
-        // polygons without reading their rings. Keep the original order for
-        // first matches and queries that include points or lines.
+        // polygons without reading their rings. Only the experimental First
+        // entry points defer containment for arbitrary input kinds. A missed
+        // walk has not disproved containment in the other direction.
         let walk_first = self.query_tree.as_ref().filter(|_| {
-            !self.first_only
-                && self
-                    .query_edges
-                    .set
-                    .members
-                    .iter()
-                    .all(|member| member.closed)
+            (WITNESS_WALK_FIRST && self.first_only)
+                || (!self.first_only
+                    && self
+                        .query_edges
+                        .set
+                        .members
+                        .iter()
+                        .all(|member| member.closed))
         });
         if let Some(tree) = walk_first {
             walk(tree, &mut matches, edge_resolver);
+            if WITNESS_WALK_FIRST && self.first_only && matches.doc_ids.len() != 0 {
+                return matches.doc_ids;
+            }
         }
         let walked = walk_first.is_some();
 
