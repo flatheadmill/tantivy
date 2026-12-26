@@ -200,14 +200,20 @@ impl InnerIndexReader {
     /// This function acquires a lock to prevent GC from removing files
     /// as we are opening our index.
     fn open_segment_readers(index: &Index) -> crate::Result<Vec<SegmentReader>> {
-        // Prevents segment files from getting deleted while we are in the process of opening them
-        let _meta_lock = index.directory().acquire_lock(&META_LOCK)?;
-        let searchable_segments = index.searchable_segments()?;
-        let segment_readers = searchable_segments
-            .iter()
-            .map(SegmentReader::open)
-            .collect::<crate::Result<_>>()?;
-        Ok(segment_readers)
+        index.validate_plugin_claims()?;
+        let captured = {
+            let _meta_lock = index.directory().acquire_lock(&META_LOCK)?;
+            index
+                .searchable_segments()?
+                .iter()
+                .map(|segment| SegmentReader::capture(segment, None))
+                .collect::<crate::Result<Vec<_>>>()?
+        };
+        // All required files are pinned. Validation can scan them without blocking GC.
+        captured
+            .into_iter()
+            .map(|segment| segment.finish())
+            .collect()
     }
 
     fn track_segment_readers_in_inventory(

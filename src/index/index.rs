@@ -784,12 +784,11 @@ impl Index {
             .chain(self.custom_plugins.iter().cloned())
     }
 
-    /// Validates that the registered plugin set matches the index's recorded plugin set:
-    /// no two plugins claim the same extension, none claim a reserved one, and the
-    /// registered custom plugins exactly match the extensions the index was created with.
-    /// The plugin set is part of the index's structure, like the schema, and is fixed at
-    /// creation.
-    pub(crate) fn validate_plugins(&self) -> crate::Result<()> {
+    /// Check ownership without requiring readers to register every persisted plugin.
+    pub(crate) fn validate_plugin_claims(&self) -> crate::Result<()> {
+        if self.custom_plugins.is_empty() {
+            return Ok(());
+        }
         // No two plugins may claim the same extension, and none may claim a reserved one.
         let all_plugins: Vec<_> = self.all_plugins().collect();
         let mut claimed_extensions: HashSet<&str> =
@@ -807,7 +806,16 @@ impl Index {
                 conflicting.into_iter().collect::<Vec<_>>().join(", "),
             ));
         }
+        Ok(())
+    }
 
+    /// Validates that the registered plugin set matches the index's recorded plugin set:
+    /// no two plugins claim the same extension, none claim a reserved one, and the
+    /// registered custom plugins exactly match the extensions the index was created with.
+    /// The plugin set is part of the index's structure, like the schema, and is fixed at
+    /// creation.
+    pub(crate) fn validate_plugins(&self) -> crate::Result<()> {
+        self.validate_plugin_claims()?;
         // The index persists, at creation, the custom plugin extensions it requires; that
         // index-wide record is the single source of truth for the plugin set. The currently
         // registered custom plugins must match it exactly.

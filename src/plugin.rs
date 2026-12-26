@@ -7,10 +7,14 @@
 //! implemented as plugins; external code attaches new data to segments through the same
 //! trait without modifying tantivy internals.
 
+mod reader;
+
 use std::any::Any;
 use std::collections::BTreeMap;
 
 use common::HasLen;
+pub(crate) use reader::{CapturedPlugin, RetainedComponent};
+pub use reader::{PendingPluginReader, PluginReader, PluginReaderContext};
 
 use crate::index::{IndexSettings, SegmentComponent, SegmentReader};
 use crate::indexer::doc_id_mapping::SegmentDocIdMapping;
@@ -39,6 +43,25 @@ pub trait SegmentPlugin: Send + Sync + 'static {
     /// File extensions this component manages (e.g., `["idx", "pos", "term"]` for postings).
     fn extensions(&self) -> &[&str];
 
+    /// Optionally retain immutable state for one segment reader and its clones.
+    ///
+    /// Called once per registered custom plugin during segment capture. Open the required
+    /// components through the context, then return a closure to parse and validate them.
+    /// Capture can run under the metadata lock: do not scan files or acquire locks here.
+    /// Finishing runs after capture, outside that lock and before publishing the reader.
+    /// An error in either step aborts the new reader generation.
+    ///
+    /// With `Some`, at least one extension is required for lookup. All extensions of this plugin
+    /// share one state and only captured files are available through
+    /// [`SegmentReader::open_read`]. The default `None` leaves the plugin on the legacy by-name
+    /// path, which cannot guarantee reads after collection.
+    fn capture_reader(
+        &self,
+        _ctx: &mut PluginReaderContext<'_>,
+    ) -> crate::Result<Option<PendingPluginReader>> {
+        Ok(None)
+    }
+
     /// Create a writer for accumulating and serializing data during indexing.
     ///
     /// Returns a type-erased writer. The `SegmentWriter` will downcast to the concrete
@@ -63,6 +86,13 @@ pub trait SegmentPlugin: Send + Sync + 'static {
     ) -> crate::Result<BTreeMap<String, ComponentSpaceUsage>> {
         let mut usage = BTreeMap::new();
         for &ext in self.extensions() {
+            // A retained owner may have deliberately omitted an optional component.
+            if segment_reader
+                .retained_component(ext)
+                .is_some_and(|c| c.file.is_none())
+            {
+                continue;
+            }
             let file = segment_reader.open_read(SegmentComponent::Custom(ext.to_string()))?;
             usage.insert(
                 ext.to_string(),

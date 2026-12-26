@@ -169,10 +169,8 @@ mod macros;
 mod future_result;
 
 // Re-exports
-pub use columnar;
 pub use common::{BitSet, ByteCount, DateTime};
-pub use query_grammar;
-pub use time;
+pub use {columnar, query_grammar, time};
 
 pub use crate::error::TantivyError;
 pub use crate::future_result::FutureResult;
@@ -233,7 +231,10 @@ pub use crate::index::{
     Segment, SegmentMeta, SegmentReader,
 };
 pub use crate::indexer::{IndexWriter, SingleSegmentIndexWriter};
-pub use crate::plugin::{PluginMergeContext, PluginWriter, PluginWriterContext, SegmentPlugin};
+pub use crate::plugin::{
+    PendingPluginReader, PluginMergeContext, PluginReader, PluginReaderContext, PluginWriter,
+    PluginWriterContext, SegmentPlugin,
+};
 pub use crate::schema::{Document, TantivyDocument, Term};
 
 /// Index format version.
