@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use common::CountingWriter;
 
 use super::*;
@@ -12,7 +14,7 @@ use crate::spatial::intersects::Intersects;
 use crate::spatial::merge_field::{merge_field, MergeSource};
 use crate::spatial::plane::Plane;
 use crate::spatial::s2edge_distances::update_edge_pair_min_distance;
-use crate::spatial::shape_index::write_cell_footer;
+use crate::spatial::shape_index::{write_cell_footer, ShapeIndex};
 use crate::spatial::sphere::Sphere;
 
 const EARTH_RADIUS: f64 = 6_371_000.0;
@@ -196,11 +198,10 @@ impl Fixture {
         let reader = CellIndexReader::open(&self.cells).unwrap();
         let mut resolver =
             EdgeResolver::new(vec![EdgeReader::<Sphere>::open(&self.edges).unwrap()]);
-        let query = Distance::new_with_walk(
+        let query = Distance::new(
             to_geometry_set(&geometry.project::<Sphere>(), 0),
             meters / EARTH_RADIUS,
             CovererOptions::default(),
-            DistanceWalk::Occupied,
         );
         let mut stats = DistanceStats::default();
         let hits =
@@ -211,6 +212,7 @@ impl Fixture {
     fn check_contact(&self, geometry: &Geometry<Plane>, expected: &[u32]) {
         let set = to_geometry_set(&geometry.project::<Sphere>(), 0);
         let intersects = Intersects::new(set.clone(), CovererOptions::default());
+        let first = Distance::any_within(set.clone(), 0.0, CovererOptions::default());
         let zero = Distance::new(set, 0.0, CovererOptions::default());
         let mut filter = BitSet::with_max_value(self.max_doc);
         for doc in (0..self.max_doc).step_by(2) {
@@ -225,9 +227,12 @@ impl Fixture {
             for terms in [None, Some(&filter)] {
                 let hits = intersects.search(&reader, terms, &mut resolver, self.max_doc);
                 let near = zero.search(&reader, terms, &mut resolver, self.max_doc);
+                let any = first.search(&reader, terms, &mut resolver, self.max_doc);
+                assert_eq!(any.len(), hits.len().min(1));
                 for doc in 0..self.max_doc {
                     let want = expected.contains(&doc) && terms.is_none_or(|f| f.contains(doc));
                     assert_eq!(hits.contains(doc), want, "Intersects, document {doc}");
+                    assert!(!any.contains(doc) || want);
                     assert_eq!(near.contains(doc), want, "Distance, document {doc}");
                 }
             }
@@ -243,14 +248,11 @@ impl Fixture {
                 "reference fixture at {meters}m"
             );
         }
-        for walk in [DistanceWalk::Flood, DistanceWalk::Occupied] {
-            let mut query = Distance::new_with_walk(
-                set.clone(),
-                meters / EARTH_RADIUS,
-                CovererOptions::default(),
-                walk,
-            );
-            let reader = CellIndexReader::open_with_doc_ids(&self.cells, &self.doc_ids).unwrap();
+        let mut query = Distance::new(set, meters / EARTH_RADIUS, CovererOptions::default());
+        for reader in [
+            CellIndexReader::open(&self.cells).unwrap(),
+            CellIndexReader::open_with_doc_ids(&self.cells, &self.doc_ids).unwrap(),
+        ] {
             let mut resolver =
                 EdgeResolver::new(vec![EdgeReader::<Sphere>::open(&self.edges).unwrap()]);
             let mut filter = BitSet::with_max_value(self.max_doc);
@@ -269,105 +271,50 @@ impl Fixture {
                         self.max_doc,
                         &mut stats,
                     );
-                    if first_only && walk == DistanceWalk::Occupied {
-                        if meters > 0.0 {
-                            let deferred = query.search_occupied_first_walk(
-                                &reader,
-                                terms_filter,
-                                &mut resolver,
-                                self.max_doc,
-                            );
-                            let mut work = DistanceStats::default();
-                            let profiled = query.search_occupied_first_walk_with_stats(
-                                &reader,
-                                terms_filter,
-                                &mut resolver,
-                                self.max_doc,
-                                &mut work,
-                            );
-                            // The first live witness may change, but not existence.
-                            assert_eq!(deferred.len(), usize::from(!expected.is_empty()));
-                            assert_eq!(profiled.len(), deferred.len());
-                            for doc in 0..self.max_doc {
-                                assert_eq!(profiled.contains(doc), deferred.contains(doc));
-                                if deferred.contains(doc) {
-                                    assert!(expected.contains(&doc));
-                                }
-                            }
-                        }
-                        let bound_first = Distance::any_within_with_walk(
-                            set.clone(),
-                            meters / EARTH_RADIUS,
-                            CovererOptions::default(),
-                            walk,
-                        )
-                        .without_leaf_precheck();
-                        let mut checked = DistanceStats::default();
-                        let other = bound_first.search_with_stats(
-                            &reader,
-                            terms_filter,
-                            &mut resolver,
-                            self.max_doc,
-                            &mut checked,
-                        );
-                        assert_eq!(other.len(), hits.len());
-                        for doc in 0..self.max_doc {
-                            assert_eq!(other.contains(doc), hits.contains(doc));
-                        }
-                        let c = &checked.occupied;
-                        assert_eq!(c.precheck_sidecar_refs, 0);
-                        assert_eq!(c.boundary_rejected_ranges, c.rejected_without_payload);
-                    }
-                    let c = &stats.occupied;
-                    assert_eq!(
-                        c.boundary_rejected_ranges,
-                        c.rejected_without_payload
-                            + c.rejected_after_sidecar
-                            + c.rejected_after_leaf_decode
-                    );
-                    assert!(c.occupied_roots_rejected <= c.occupied_roots_visited);
                     assert_eq!(diagnostic.len(), hits.len());
                     for doc in 0..self.max_doc {
                         assert_eq!(diagnostic.contains(doc), hits.contains(doc));
                     }
                     assert_eq!(
-                        stats.containment.documents_added
-                            + stats.covering.documents_added
-                            + stats.flood.documents_added
-                            + stats.occupied.documents_added,
-                        hits.len() as u64,
+                        stats.intersects_elapsed.is_some(),
+                        meters <= 0.0 || meters.is_nan()
+                    );
+                    assert_eq!(
+                        stats.containment.documents_added + stats.occupied.documents_added,
+                        if meters > 0.0 { hits.len() as u64 } else { 0 },
                     );
                     let probe = &stats.containment;
                     assert_eq!(
-                        probe.clipped_shape_refs,
-                        probe.seen_skips + probe.document_lookups
+                        probe.candidates.clipped_shape_refs,
+                        probe.candidates.seen_skips + probe.candidates.document_lookups
                     );
                     assert_eq!(
-                        probe.document_lookups,
-                        probe.filtered_skips
-                            + probe.settled_document_skips
+                        probe.candidates.document_lookups,
+                        probe.candidates.filtered_skips
+                            + probe.candidates.settled_document_skips
                             + probe.geometry_locates
                     );
-                    assert_eq!(stats.flood.range_lookups, stats.flood.queue_pops);
                     let occupied = &stats.occupied;
-                    if query.query_tree.is_some() {
-                        assert_eq!(stats.covering.range_lookups, 0);
-                        assert_eq!(stats.covering.stored_cells_opened, 0);
+                    if reader.has_doc_ids() {
                         assert_eq!(occupied.all_seen_leaves, 0);
                         assert_eq!(occupied.leaf_decodes, occupied.stored_cells_opened);
                         assert_eq!(
                             occupied.leaf_prechecks,
                             occupied.sidecar_settled_leaves + occupied.precheck_short_circuits
                         );
-                        if !first_only && occupied.queue_pops != 0 {
-                            assert_eq!(
-                                occupied.accepted_positions
-                                    + occupied.rejected_positions
-                                    + occupied.sidecar_settled_leaves
-                                    + occupied.stored_cells_opened,
-                                u64::from(reader.cell_count())
-                            );
-                        }
+                    } else {
+                        assert_eq!(occupied.sidecar_settled_leaves, 0);
+                        assert_eq!(occupied.leaf_decodes, occupied.leaf_prechecks);
+                    }
+                    if !first_only && occupied.queue_pops != 0 {
+                        assert_eq!(
+                            occupied.accepted_positions
+                                + occupied.rejected_positions
+                                + occupied.sidecar_settled_leaves
+                                + occupied.all_seen_leaves
+                                + occupied.stored_cells_opened,
+                            u64::from(reader.cell_count())
+                        );
                     }
                     assert!(occupied.interior_accepts <= occupied.interior_tests);
                     assert!(occupied.interior_positions <= occupied.accepted_positions);
@@ -395,6 +342,7 @@ impl Fixture {
                     assert_eq!(
                         occupied.leaf_prechecks,
                         occupied.sidecar_settled_leaves
+                            + occupied.all_seen_leaves
                             + occupied.rejected_leaves
                             + occupied.stored_cells_opened
                             + occupied.accepted_leaves
@@ -403,6 +351,7 @@ impl Fixture {
                         occupied.queue_pops,
                         occupied.range_splits
                             + occupied.sidecar_settled_leaves
+                            + occupied.all_seen_leaves
                             + occupied.boundary_rejected_ranges
                             + occupied.stored_cells_opened
                             + occupied.accepted_ranges
@@ -420,17 +369,10 @@ impl Fixture {
                         stats.containment.point_lookups,
                         stats.containment.stored_cells_opened + stats.containment.empty_lookups
                     );
-                    for phase in [
-                        &stats.containment,
-                        &stats.covering,
-                        &stats.flood,
-                        &stats.occupied,
-                    ] {
-                        assert_eq!(
-                            phase.clipped_shape_refs,
-                            phase.seen_skips + phase.document_lookups
-                        );
-                    }
+                    assert_eq!(
+                        occupied.candidates.clipped_shape_refs,
+                        occupied.candidates.seen_skips + occupied.candidates.document_lookups
+                    );
                     assert_eq!(
                         hits.len(),
                         if first_only {
@@ -438,7 +380,8 @@ impl Fixture {
                         } else {
                             expected.len()
                         },
-                        "distance {meters}, first_only {first_only}, walk {walk:?}"
+                        "distance {meters}, first_only {first_only}, sidecar {}",
+                        reader.has_doc_ids()
                     );
                     for doc in 0..self.max_doc {
                         if hits.contains(doc) {
@@ -571,6 +514,7 @@ fn check_query_inside_candidate(query: &Geometry<Plane>, contained_member: usize
     assert_eq!(hits.len(), 1);
     assert!(hits.contains(0));
     fixture.check(query, 0.0, &[0]);
+    fixture.check(query, 2.0_f64.powi(-60) * EARTH_RADIUS, &[0]);
     fixture.check(query, 1.0, &[0]);
 }
 
@@ -610,10 +554,37 @@ fn test_boundary_cell_points_and_holes() {
 }
 
 #[test]
+fn test_small_distance_preserves_holes_and_member_interiors() {
+    let Geometry::Polygon(mut shell) = square(2.0, 2.0, 1.0) else {
+        unreachable!()
+    };
+    let Geometry::Polygon(hole) = square(2.0, 2.0, 0.1) else {
+        unreachable!()
+    };
+    shell.push(hole[0].iter().rev().copied().collect());
+    let polygon = Geometry::Polygon(shell);
+    let point = Geometry::Point([2.0, 2.0]);
+    let inside = Geometry::Point([2.2, 2.0]);
+    let meters = 2.0_f64.powi(-60) * EARTH_RADIUS;
+    let stored = Fixture::new(std::slice::from_ref(&polygon));
+    stored.check(&point, meters, &[]);
+    stored.check(&inside, meters, &[0]);
+    stored.check(&square(2.0, 2.0, 0.01), meters, &[]);
+
+    let points = Fixture::new(&[point, inside]);
+    points.check(&polygon, meters, &[1]);
+    let overlap = Geometry::GeometryCollection(vec![polygon, square(2.25, 2.0, 0.1)]);
+    points.check(&overlap, meters, &[1]);
+}
+
+#[test]
 fn test_point_queries_and_zero_distance_convention() {
     let fixture = Fixture::new(&[Geometry::LineString(vec![[-0.01, 0.0], [0.01, 0.0]])]);
     fixture.check(&Geometry::Point([0.0, 0.0001]), 60.96, &[0]);
-    fixture.check(&Geometry::Point([0.0, 0.0001]), 0.0, &[]);
+    for meters in [0.0, -1.0, f64::NAN] {
+        fixture.check(&Geometry::Point([0.0, 0.0001]), meters, &[]);
+        fixture.check(&Geometry::Point([0.0, 0.0]), meters, &[0]);
+    }
     fixture.check(
         &Geometry::LineString(vec![[0.01, 0.0], [0.02, 0.01]]),
         0.0,
@@ -682,23 +653,27 @@ fn test_ancestor_cell_does_not_imply_a_match() {
 }
 
 #[test]
-fn test_query_boundary_cover_is_uniform_and_preserves_sparse_edges() {
+fn test_query_cells_cover_sparse_edges_across_faces() {
     let query = Distance::new(
         to_geometry_set(&square(44.99, 0.0, 0.02).project::<Sphere>(), 0),
         61.0 / EARTH_RADIUS,
         CovererOptions::default(),
     );
-    let boundary = query.boundary.as_ref().unwrap();
-    assert!(boundary.cells.iter().all(|id| id.level() == boundary.level));
-    let ids: HashSet<_> = boundary.cells.iter().copied().collect();
-    for &(member, edge) in &query.edges {
-        let (a, b) = query.query_edges.get_edge((0, member), edge);
+    let band = query.band.as_ref().unwrap();
+    for &(member, edge) in &band.edges {
+        let (a, b) = query.intersects.query_edges.get_edge((0, member), edge);
         for i in 0..=100 {
             let t = i as f64 / 100.0;
             let p = std::array::from_fn::<_, 3, _>(|axis| a[axis] * (1.0 - t) + b[axis] * t);
             let norm = p.iter().map(|v| v * v).sum::<f64>().sqrt();
             let p = p.map(|v| v / norm);
-            assert!(ids.contains(&Sphere::cell_id_from_point(&p).parent(boundary.level)));
+            let id = Sphere::cell_id_from_point(&p);
+            let cell = query.intersects.query_index.find_cell(id).unwrap();
+            assert!(cell
+                .find_shape((0, member))
+                .unwrap()
+                .edge_indices
+                .contains(&edge));
         }
     }
     let fixture = Fixture::new(&[Geometry::Point([45.0101, 0.0])]);
@@ -740,7 +715,7 @@ fn test_merged_mixed_levels_preserve_interior_and_sparse_boundary_hits() {
 }
 
 #[test]
-fn test_flood_crosses_faces_dateline_and_poles() {
+fn test_distance_across_faces_dateline_and_poles() {
     let wrap = |lon: f64| (lon + 180.0).rem_euclid(360.0) - 180.0;
     for [lon, lat] in [
         [45.0, 0.0],
@@ -759,6 +734,23 @@ fn test_flood_crosses_faces_dateline_and_poles() {
             })
             .collect();
         Fixture::new(&geometries).check_reference(&query, 1000.0);
+    }
+}
+
+#[test]
+fn test_middle_of_a_query_arc_on_a_face_without_either_endpoint() {
+    let line = Geometry::LineString(vec![[-80.0, 0.0], [80.0, 0.0]]);
+    let values = [
+        Geometry::Point([0.0, 0.0]),
+        Geometry::Point([0.0, 0.001]),
+        Geometry::Point([0.0, 0.03]),
+        Geometry::LineString(vec![[3.0, -2.0], [3.0, 2.0]]),
+    ];
+    for merged in [false, true] {
+        let fixture = Fixture::build(&values, merged);
+        fixture.check_contact(&line, &[0, 3]);
+        fixture.check(&line, 2.0_f64.powi(-60) * EARTH_RADIUS, &[0, 3]);
+        fixture.check(&line, 1000.0, &[0, 1, 3]);
     }
 }
 
@@ -796,11 +788,10 @@ fn test_occupied_walk_finds_long_stored_edges_across_faces() {
     for latitude in [44.83, 45.02] {
         let point = Geometry::Point([-84.995, latitude]);
         fixture.check_reference(&point, 500.0);
-        let query = Distance::new_with_walk(
+        let query = Distance::new(
             to_geometry_set(&point.project::<Sphere>(), 0),
             500.0 / EARTH_RADIUS,
             CovererOptions::default(),
-            DistanceWalk::Occupied,
         );
         let mut stats = DistanceStats::default();
         let hits = query.search_with_stats(
@@ -841,11 +832,10 @@ fn test_occupied_checks_unsettled_polygons_at_the_rim() {
     );
     let reader = CellIndexReader::open_with_doc_ids(&cells, &docs).unwrap();
     let mut resolver = EdgeResolver::new(vec![EdgeReader::<Sphere>::open(&fixture.edges).unwrap()]);
-    let query = Distance::new_with_walk(
+    let query = Distance::new(
         to_geometry_set(&polygon.project::<Sphere>(), 0),
         1.0 / EARTH_RADIUS,
         CovererOptions::default(),
-        DistanceWalk::Occupied,
     );
     let mut stats = DistanceStats::default();
     let hits = query.search_with_stats(&reader, None, &mut resolver, fixture.max_doc, &mut stats);
@@ -865,11 +855,10 @@ fn test_occupied_bulk_match_spares_the_stored_rings() {
     let reader = CellIndexReader::open_with_doc_ids(&fixture.cells, &fixture.doc_ids).unwrap();
     let mut resolver = EdgeResolver::new(vec![EdgeReader::<Sphere>::open(&fixture.edges).unwrap()]);
     let polygon = square(10.0, 0.0, 0.001);
-    let mut query = Distance::new_with_walk(
+    let mut query = Distance::new(
         to_geometry_set(&polygon.project::<Sphere>(), 0),
         2.0,
         CovererOptions::default(),
-        DistanceWalk::Occupied,
     );
     for first in [false, true] {
         query.first_only = first;
@@ -878,7 +867,10 @@ fn test_occupied_bulk_match_spares_the_stored_rings() {
             query.search_with_stats(&reader, None, &mut resolver, fixture.max_doc, &mut stats);
         assert!(hits.contains(0));
         assert_eq!(stats.occupied.bulk_documents_added, u64::from(!first));
-        assert_eq!(stats.containment.settled_document_skips, u64::from(!first));
+        assert_eq!(
+            stats.containment.candidates.settled_document_skips,
+            u64::from(!first)
+        );
         assert_eq!(stats.containment.geometry_locates, u64::from(first));
         assert_eq!(
             stats.containment.complete_member_contains_tests,
@@ -905,20 +897,19 @@ fn test_occupied_skips_all_values_of_a_matched_document() {
     filter.insert(0);
     let polygons =
         Geometry::GeometryCollection(vec![square(10.0, 0.0, 0.001), square(10.01, 0.0, 0.001)]);
-    let query = Distance::new_with_walk(
+    let query = Distance::new(
         to_geometry_set(&polygons.project::<Sphere>(), 0),
         2.0,
         CovererOptions::default(),
-        DistanceWalk::Occupied,
     );
     let mut stats = DistanceStats::default();
     let hits = query.search_with_stats(&reader, Some(&filter), &mut resolver, 2, &mut stats);
     assert!(hits.contains(0));
     assert!(!hits.contains(1));
     assert_eq!(stats.occupied.bulk_documents_added, 1);
-    assert_eq!(stats.containment.filtered_skips, 1);
-    assert_eq!(stats.containment.settled_document_skips, 2);
-    assert_eq!(stats.containment.seen_skips, 3);
+    assert_eq!(stats.containment.candidates.filtered_skips, 1);
+    assert_eq!(stats.containment.candidates.settled_document_skips, 2);
+    assert_eq!(stats.containment.candidates.seen_skips, 3);
     assert_eq!(stats.containment.geometry_locates, 0);
 }
 
@@ -932,7 +923,7 @@ fn test_occupied_checks_containment_first_for_mixed_queries() {
     let (hits, stats) = fixture.occupied_stats(&mixed, 1.0, None);
     assert!(hits.contains(0));
     assert_eq!(stats.containment.documents_added, 1);
-    assert_eq!(stats.containment.settled_document_skips, 0);
+    assert_eq!(stats.containment.candidates.settled_document_skips, 0);
     assert_eq!(stats.occupied.all_seen_leaves, 1);
 }
 
@@ -945,14 +936,14 @@ fn test_occupied_skips_seen_leaf_before_query_descent() {
     let (hits, stats) = fixture.occupied_stats(&point, 61.0, Some(&filter));
     assert!(hits.contains(0));
     assert!(!hits.contains(1));
-    assert_eq!(stats.containment.filtered_skips, 1);
+    assert_eq!(stats.containment.candidates.filtered_skips, 1);
     assert_eq!(stats.containment.documents_added, 1);
-    assert_eq!(stats.covering.stored_cells_opened, 0);
+    assert!(stats.intersects_elapsed.is_none());
     assert_eq!(stats.occupied.leaf_prechecks, 1);
     assert_eq!(stats.occupied.all_seen_leaves, 1);
     assert_eq!(stats.occupied.query_nodes, 0);
     assert_eq!(stats.occupied.stored_cells_opened, 0);
-    assert_eq!(stats.occupied.clipped_shape_refs, 0);
+    assert_eq!(stats.occupied.candidates.clipped_shape_refs, 0);
     assert_eq!(stats.occupied.boundary_rejected_ranges, 0);
 }
 
@@ -963,7 +954,7 @@ fn test_occupied_skips_line_matched_on_another_face() {
     let point = Geometry::Point([45.0, 35.265]);
     let (hits, stats) = fixture.occupied_stats(&point, 500.0, None);
     assert!(hits.contains(0));
-    assert_eq!(stats.covering.documents_added, 0);
+    assert!(stats.intersects_elapsed.is_none());
     assert_eq!(stats.occupied.documents_added, 1);
     assert_eq!(stats.occupied.leaf_prechecks, 2);
     assert_eq!(stats.occupied.stored_cells_opened, 1);
@@ -984,15 +975,15 @@ fn test_occupied_prechecks_mixed_and_distant_leaves() {
     let (hits, stats) = fixture.occupied_stats(&point, 500.0, None);
     assert!(hits.contains(1));
     assert_eq!(stats.containment.documents_added, 1);
-    assert_eq!(stats.covering.stored_cells_opened, 0);
+    assert!(stats.intersects_elapsed.is_none());
     let occupied = stats.occupied;
     assert_eq!(occupied.leaf_prechecks, 3);
     assert_eq!(occupied.all_seen_leaves, 1);
     assert_eq!(occupied.rejected_leaves, 1);
     assert_eq!(occupied.boundary_rejected_ranges, 1);
     assert_eq!(occupied.stored_cells_opened, 1);
-    assert_eq!(occupied.clipped_shape_refs, 2);
-    assert_eq!(occupied.seen_skips, 1);
+    assert_eq!(occupied.candidates.clipped_shape_refs, 2);
+    assert_eq!(occupied.candidates.seen_skips, 1);
     assert_eq!(occupied.documents_added, 1);
 }
 
@@ -1158,11 +1149,10 @@ fn test_occupied_first_match_keeps_sidecar_order_with_blocks() {
     let blocks = DocIdBlocks::build(&field).unwrap();
     let reader = blocks.open_reader(&field).unwrap();
     let mut resolver = EdgeResolver::new(vec![EdgeReader::<Sphere>::open(&fixture.edges).unwrap()]);
-    let mut query = Distance::new_with_walk(
+    let mut query = Distance::new(
         to_geometry_set(&point.project::<Sphere>(), 0),
         2.0,
         CovererOptions::default(),
-        DistanceWalk::Occupied,
     );
     for first in [false, true] {
         query.first_only = first;
@@ -1195,11 +1185,10 @@ fn test_occupied_admits_repeated_documents_through_the_last_cell() {
     assert!(reader.doc_id_slices(2, 1).head.is_empty());
     let mut resolver = EdgeResolver::new(vec![EdgeReader::<Sphere>::open(&fixture.edges).unwrap()]);
     let point = Geometry::<Plane>::Point([45.0, 0.0]);
-    let mut query = Distance::new_with_walk(
+    let mut query = Distance::new(
         to_geometry_set(&point.project::<Sphere>(), 0),
         2.0,
         CovererOptions::default(),
-        DistanceWalk::Occupied,
     );
     let mut live = BitSet::with_max_value(fixture.max_doc);
     live.insert(0);
@@ -1250,11 +1239,10 @@ fn test_occupied_prechecks_the_last_document_in_the_last_cell() {
         assert_eq!(docs, [1, 2]);
         let mut live = BitSet::with_max_value(fixture.max_doc);
         live.insert(2);
-        let mut query = Distance::new_with_walk(
+        let mut query = Distance::new(
             to_geometry_set(&points[2].project::<Sphere>(), 0),
             200.0 / EARTH_RADIUS,
             CovererOptions::default(),
-            DistanceWalk::Occupied,
         );
         let mut stats = DistanceStats::default();
         let hits =
@@ -1299,11 +1287,10 @@ fn test_occupied_bulk_match_skips_another_value_of_the_document() {
     assert_eq!(reader.cell_count(), 2);
     let mut resolver = EdgeResolver::new(vec![EdgeReader::<Sphere>::open(&fixture.edges).unwrap()]);
     let point = Geometry::<Plane>::Point([10.0, 10.0]);
-    let query = Distance::new_with_walk(
+    let query = Distance::new(
         to_geometry_set(&point.project::<Sphere>(), 0),
         1.1,
         CovererOptions::default(),
-        DistanceWalk::Occupied,
     );
     let mut stats = DistanceStats::default();
     let hits = query.search_with_stats(&reader, None, &mut resolver, fixture.max_doc, &mut stats);
@@ -1397,15 +1384,11 @@ fn test_computed_distance_threshold_is_inclusive() {
         let fixture = Fixture::new(&[candidate.clone()]);
         let set = to_geometry_set(&Geometry::<Plane>::Point([0.0, 0.0]).project::<Sphere>(), 0);
         let distance = full_distance(&set, &to_geometry_set(&candidate.project::<Sphere>(), 0));
-        for walk in [DistanceWalk::Flood, DistanceWalk::Occupied] {
-            let mut query = Distance::new_with_walk(
-                set.clone(),
-                meters / EARTH_RADIUS,
-                CovererOptions::default(),
-                walk,
-            );
-            let reader =
-                CellIndexReader::open_with_doc_ids(&fixture.cells, &fixture.doc_ids).unwrap();
+        let mut query = Distance::new(set, meters / EARTH_RADIUS, CovererOptions::default());
+        for reader in [
+            CellIndexReader::open(&fixture.cells).unwrap(),
+            CellIndexReader::open_with_doc_ids(&fixture.cells, &fixture.doc_ids).unwrap(),
+        ] {
             let mut resolver =
                 EdgeResolver::new(vec![EdgeReader::<Sphere>::open(&fixture.edges).unwrap()]);
             // Set the chord threshold directly so conversion to radians and back cannot change it.
@@ -1418,7 +1401,7 @@ fn test_computed_distance_threshold_is_inclusive() {
                 (distance, 1),
                 (S1ChordAngle::from_length2(distance.length2().next_up()), 1),
             ] {
-                query.max_distance = Some(limit);
+                query.band.as_mut().unwrap().distance = limit;
                 for first_only in [false, true] {
                     query.first_only = first_only;
                     assert_eq!(
@@ -1473,11 +1456,10 @@ fn test_occupied_accepts_the_middle_of_a_long_line() {
             fixture.reference_matches(&line, 10000.0),
             (0..32).collect::<Vec<_>>()
         );
-        let mut query = Distance::new_with_walk(
+        let mut query = Distance::new(
             to_geometry_set(&line.project::<Sphere>(), 0),
             10000.0 / EARTH_RADIUS,
             CovererOptions::default(),
-            DistanceWalk::Occupied,
         );
         let first = u32::from_le_bytes(fixture.doc_ids[..4].try_into().unwrap());
         assert!(first < 32);
@@ -1558,12 +1540,7 @@ fn test_occupied_rim_at_the_computed_distance_across_faces() {
     let fixture = Fixture::new(&[candidate.clone()]);
     let set = to_geometry_set(&point.project::<Sphere>(), 0);
     let distance = full_distance(&set, &to_geometry_set(&candidate.project::<Sphere>(), 0));
-    let mut query = Distance::new_with_walk(
-        set,
-        distance.to_radians(),
-        CovererOptions::default(),
-        DistanceWalk::Occupied,
-    );
+    let mut query = Distance::new(set, distance.to_radians(), CovererOptions::default());
     let reader = CellIndexReader::open_with_doc_ids(&fixture.cells, &fixture.doc_ids).unwrap();
     let mut resolver = EdgeResolver::new(vec![EdgeReader::<Sphere>::open(&fixture.edges).unwrap()]);
     for (limit, expected) in [
@@ -1571,7 +1548,7 @@ fn test_occupied_rim_at_the_computed_distance_across_faces() {
         (distance, 1),
         (distance.successor(), 1),
     ] {
-        query.max_distance = Some(limit);
+        query.band.as_mut().unwrap().distance = limit;
         let mut stats = DistanceStats::default();
         let hits =
             query.search_with_stats(&reader, None, &mut resolver, fixture.max_doc, &mut stats);
@@ -1620,11 +1597,10 @@ fn test_occupied_inside_ranges_respect_holes_filters_and_deletes() {
     rings.push(hole[0].iter().rev().copied().collect());
     let shape =
         Geometry::GeometryCollection(vec![Geometry::Polygon(rings), square(10.0, 10.0, 0.025)]);
-    let mut query = Distance::new_with_walk(
+    let mut query = Distance::new(
         to_geometry_set(&shape.project::<Sphere>(), 0),
         1.0 / EARTH_RADIUS,
         CovererOptions::default(),
-        DistanceWalk::Occupied,
     );
     // The groups lie in the hole, the shell and an island in the hole.
     let mut values = Vec::new();
@@ -1677,7 +1653,7 @@ fn test_occupied_inside_ranges_respect_holes_filters_and_deletes() {
                         }
                     }
                     assert_eq!(stats.containment.documents_added, 0);
-                    assert_eq!(stats.covering.stored_cells_opened, 0);
+                    assert!(stats.intersects_elapsed.is_none());
                     assert_eq!(stats.occupied.interior_documents_added, count as u64);
                     assert_eq!(stats.occupied.edge_pairs, 0);
                     assert_eq!(stats.occupied.edge_bound_skips, 0);
@@ -1753,11 +1729,10 @@ fn test_occupied_tiny_distance_across_a_padded_divider() {
     for (power, expected) in [(-60, false), (-48, true)] {
         let limit = 2.0_f64.powi(power);
         assert_eq!(distance <= S1ChordAngle::from_radians(limit), expected);
-        let query = Distance::new_with_walk(
+        let query = Distance::new(
             to_geometry_set(&polygon.project::<Sphere>(), 0),
             limit,
             CovererOptions::default(),
-            DistanceWalk::Occupied,
         );
         for fixture in [
             Fixture::new(&points[..1]),
@@ -1821,7 +1796,6 @@ fn test_occupied_interior_across_three_faces() {
             10000.0 / EARTH_RADIUS,
             CovererOptions::default(),
         );
-        assert!(first.flood_cover().is_some());
         let cells = CellIndexReader::open(&fixture.cells).unwrap();
         let mut resolver =
             EdgeResolver::new(vec![EdgeReader::<Sphere>::open(&fixture.edges).unwrap()]);
@@ -1844,11 +1818,10 @@ fn test_occupied_first_live_document_in_an_interior_face() {
         }
     }
     let fixture = Fixture::new(&values);
-    let mut query = Distance::new_with_walk(
+    let mut query = Distance::new(
         to_geometry_set(&polygon.project::<Sphere>(), 0),
         1000.0 / EARTH_RADIUS,
         CovererOptions::default(),
-        DistanceWalk::Occupied,
     );
     query.first_only = true;
     let first = u32::from_le_bytes(fixture.doc_ids[..4].try_into().unwrap());
@@ -1894,20 +1867,19 @@ fn test_occupied_first_live_document_in_an_interior_face() {
 }
 
 #[test]
-fn occupied_first_walk_retains_complete_polygon_fallback_and_filter() {
+fn test_occupied_first_walk_retains_complete_polygon_fallback_and_filter() {
     // The query point is strictly inside doc 0 and far from its boundary;
-    // doc 1 is a nearby point excluded by the mask. A walk miss, or a failed
-    // containment test in the other direction, cannot disprove doc 0.
+    // doc 1 is a nearby point. The walk may find doc 1 immediately, but a
+    // walk miss cannot disprove containment by doc 0.
     let fixture = Fixture::new(&[
         square(0., 0., 8.),
         Geometry::Point([0., 0.]),
         Geometry::Point([40., 40.]),
     ]);
-    let q = Distance::any_within_with_walk(
+    let query = Distance::any_within(
         to_geometry_set(&Geometry::Point([0., 0.]).project::<Sphere>(), 0),
         1. / EARTH_RADIUS,
         CovererOptions::default(),
-        DistanceWalk::Occupied,
     );
     let cells = CellIndexReader::open_with_doc_ids(&fixture.cells, &fixture.doc_ids).unwrap();
     for (id, want) in [(0, true), (1, true), (2, false)] {
@@ -1916,21 +1888,21 @@ fn occupied_first_walk_retains_complete_polygon_fallback_and_filter() {
         let mut resolver =
             EdgeResolver::new(vec![EdgeReader::<Sphere>::open(&fixture.edges).unwrap()]);
         let mut stats = DistanceStats::default();
-        let s = q.search_occupied_first_walk_with_stats(
+        let profiled = query.search_occupied_first_walk_with_stats(
             &cells,
             Some(&filter),
             &mut resolver,
             fixture.max_doc,
             &mut stats,
         );
-        assert_eq!(s.contains(id), want);
-        assert_eq!(s.len(), u32::from(want) as usize);
-        assert!(stats.occupied.occupied_roots_visited > 0);
-        let baseline = q.search(&cells, Some(&filter), &mut resolver, fixture.max_doc);
+        assert_eq!(profiled.contains(id), want);
+        assert_eq!(profiled.len(), usize::from(want));
+
+        let baseline = query.search(&cells, Some(&filter), &mut resolver, fixture.max_doc);
         assert_eq!(baseline.contains(id), want);
-        let bare =
-            q.search_occupied_first_walk(&cells, Some(&filter), &mut resolver, fixture.max_doc);
-        assert_eq!(bare.contains(id), want);
+        let ordinary =
+            query.search_occupied_first_walk(&cells, Some(&filter), &mut resolver, fixture.max_doc);
+        assert_eq!(ordinary.contains(id), want);
         if id == 0 {
             assert!(stats.containment.complete_member_contains_tests > 0);
         }

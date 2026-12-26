@@ -1,66 +1,47 @@
 //! Find indexed geometries within a distance of the query geometry.
 //!
-//! Flood searches the query interior and the boundary separately. Occupied
-//! searches both in one walk over the stored cells.
+//! At zero distance use Intersects. At positive distances search the
+//! stored cell ranges for both the query interior and the points near
+//! its boundary. A stored polygon may also enclose a query member.
 
-use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashSet};
 use std::time::{Duration, Instant};
 
 use common::BitSet;
 
 use super::cell_index_reader::CellIndexReader;
-use super::clip_options::ClipOptions;
-use super::clipper::Clipper;
-use super::covering::{split_edges, CoveringCell};
 use super::crossings::S2EdgeCrosser;
-use super::distance_boundary::DistanceBoundary;
 use super::distance_bounds::{discovery_distance, xyz, Bounds, EdgeBall};
 use super::distance_tree::{Decision, QueryTree};
-use super::edge_crosser::EdgeCrosser;
 use super::edge_provider::EdgeProvider;
 use super::edge_resolver::EdgeResolver;
 use super::geometry_set::GeometrySet;
-use super::plane::query::PlaneQuery;
-use super::plane::Predicate;
-use super::query_edge_provider::QueryEdgeProvider;
+use super::intersects::{CandidateStats, ContainmentStats, Intersects, Matches};
 use super::region_coverer::CovererOptions;
 use super::s1chord_angle::S1ChordAngle;
 use super::s2cell_id::S2CellId;
 use super::s2edge_distances::edge_pair_within;
-use super::s2padded_cell::S2PaddedCell;
-use super::shape_index::{ShapeCell, ShapeIndex};
-use super::shape_index_region::index_contains_point;
+use super::shape_index::ShapeCell;
 use super::surface::Surface;
 
-/// Work performed by one phase of a diagnostic Sphere search.
+/// Work performed while searching the stored cell ranges.
 #[derive(Clone, Debug, Default)]
 pub struct DistancePhaseStats {
     pub elapsed: Duration,
-    /// In the occupied walk, count only leaves passed to visit_cell.
+    /// Count only leaves passed to visit_cell.
     pub stored_cells_opened: u64,
-    pub clipped_shape_refs: u64,
-    pub document_lookups: u64,
-    pub seen_skips: u64,
-    pub settled_document_skips: u64,
-    pub filtered_skips: u64,
+    pub candidates: CandidateStats,
     /// Count pairs that reach the crossing or distance test.
     pub edge_pairs: u64,
     /// Count pairs rejected by disjoint edge balls.
     pub edge_bound_skips: u64,
-    pub containment_edges: u64,
-    pub point_lookups: u64,
-    /// In the occupied walk, count the face lookups and the three cuts per split.
+    /// Count the face lookups and the three cuts per split.
     pub range_lookups: u64,
-    pub kd_nearest_calls: u64,
-    pub kd_within_calls: u64,
     pub geometry_locates: u64,
     pub stored_edge_fetches: u64,
     pub query_contains_tests: u64,
     pub query_nodes: u64,
     pub query_nodes_rejected: u64,
     pub query_edge_bounds: u64,
-    pub complete_member_contains_tests: u64,
     pub hint_tests: u64,
     pub hint_accepts: u64,
     pub vertex_tests: u64,
@@ -91,15 +72,6 @@ pub struct DistancePhaseStats {
     /// Included in documents_added.
     pub bulk_documents_added: u64,
     pub boundary_rejected_ranges: u64,
-    /// Nonempty face-directory ranges popped by the occupied walk.
-    pub occupied_roots_visited: u64,
-    pub occupied_roots_rejected: u64,
-    /// Rejected range decisions, classified by *stored* payload access in that
-    /// range visit only. Directory probes and query geometry are not payload;
-    /// earlier containment/covering work in the same segment is not erased.
-    pub rejected_without_payload: u64,
-    pub rejected_after_sidecar: u64,
-    pub rejected_after_leaf_decode: u64,
     pub rejected_positions: u64,
     pub range_splits: u64,
     /// Stored leaves checked before testing the spatial bound.
@@ -125,55 +97,13 @@ pub struct DistancePhaseStats {
     pub empty_lookups: u64,
 }
 
-/// Diagnostic phases of Sphere distance search, not an Intersects prepass.
+/// Diagnostic phases of Sphere distance search.
 #[derive(Clone, Debug, Default)]
 pub struct DistanceStats {
-    pub containment: DistancePhaseStats,
-    pub covering: DistancePhaseStats,
-    pub flood: DistancePhaseStats,
+    /// Only a nonpositive or NaN distance calls Intersects directly.
+    pub intersects_elapsed: Option<Duration>,
+    pub containment: ContainmentStats,
     pub occupied: DistancePhaseStats,
-}
-
-/// Traversal used to find stored geometries within the requested distance.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DistanceWalk {
-    Flood,
-    Occupied,
-}
-
-/// A sweep cell in the flood fill priority queue.
-struct SweepEntry {
-    chord_to_nearest: f64,
-    cell_id: S2CellId,
-    search_threshold: f64,
-}
-
-impl PartialEq for SweepEntry {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other) == Ordering::Equal
-    }
-}
-impl Eq for SweepEntry {}
-
-impl PartialOrd for SweepEntry {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for SweepEntry {
-    fn cmp(&self, other: &Self) -> Ordering {
-        other
-            .chord_to_nearest
-            .total_cmp(&self.chord_to_nearest)
-            .then_with(|| other.cell_id.cmp(&self.cell_id))
-    }
-}
-
-struct Matches {
-    seen: BitSet,
-    containment_tested: BitSet,
-    doc_ids: BitSet,
 }
 
 // Keep the scan out of the tree walk so the loop can keep the slice and
@@ -290,20 +220,83 @@ fn child_ranges<const RECORD: bool>(
     [(start, a), (a, b), (b, c), (c, end)]
 }
 
+struct Band {
+    distance: S1ChordAngle,
+    tree: QueryTree,
+    // Each edge has a member number and a vertex offset within that member.
+    edges: Vec<(u32, u32)>,
+    balls: Vec<EdgeBall>,
+}
+
+impl Band {
+    fn new<S: Surface>(query: &Intersects<S>, distance: S1ChordAngle) -> Self {
+        let query_edges = &query.query_edges;
+        let query_index = &query.query_index;
+        let mut edges = Vec::new();
+        let mut edge_ids = Vec::new();
+        for (member_id, member) in query_edges.set.members.iter().enumerate() {
+            let mut ids = vec![u32::MAX; member.vertices.len()];
+            for ring in member.ring_offsets.windows(2) {
+                let start = ring[0];
+                let end = ring[1];
+                let edge_end = if end > start + 1 { end - 1 } else { end };
+                for (offset, id) in ids[start..edge_end].iter_mut().enumerate() {
+                    *id = edges.len() as u32;
+                    edges.push((member_id as u32, (start + offset) as u32));
+                }
+            }
+            edge_ids.push(ids);
+        }
+        let seeds: Vec<_> = query_index
+            .cells
+            .iter()
+            .map(|cell| {
+                let ids = cell
+                    .shapes
+                    .iter()
+                    .flat_map(|shape| {
+                        let member = shape.geometry_id.1 as usize;
+                        let ids = &edge_ids[member];
+                        shape
+                            .edge_indices
+                            .iter()
+                            .map(move |&edge| ids[edge as usize])
+                    })
+                    .collect();
+                (cell.cell_id, ids)
+            })
+            .collect();
+        let get_edge = |id: u32| {
+            let (member, edge) = edges[id as usize];
+            query_edges.get_edge((0, member), edge)
+        };
+        let tree = QueryTree::build::<S>(seeds, &get_edge);
+        let discovery = discovery_distance(distance);
+        let balls = (0..edges.len())
+            .map(|id| {
+                let (a, b) = get_edge(id as u32);
+                EdgeBall::new(xyz(&a), xyz(&b)).expanded(discovery)
+            })
+            .collect();
+        Self {
+            distance,
+            tree,
+            edges,
+            balls,
+        }
+    }
+
+    fn edge<S: Surface>(&self, query: &Intersects<S>, id: u32) -> (S::Point, S::Point) {
+        let (member, edge) = self.edges[id as usize];
+        query.query_edges.get_edge((0, member), edge)
+    }
+}
+
 /// Prepared distance query, built once from query geometry and applied per segment.
 pub struct Distance<S: Surface> {
-    plane: Option<PlaneQuery>,
-    query_index: ShapeIndex,
-    query_edges: QueryEdgeProvider<S>,
-    // Each edge has a member number and a vertex offset within that member. Ring gaps are skipped.
-    edges: Vec<(u32, u32)>,
-    edge_ids: Vec<Vec<u32>>,
-    query_balls: Vec<EdgeBall>,
-    boundary: Option<DistanceBoundary>,
-    query_tree: Option<QueryTree>,
-    max_distance: Option<S1ChordAngle>,
+    intersects: Intersects<S>,
+    band: Option<Band>,
     first_only: bool,
-    leaf_precheck: bool,
 }
 
 impl<S: Surface> Distance<S> {
@@ -311,157 +304,30 @@ impl<S: Surface> Distance<S> {
     /// Nonpositive values and NaN select the intersection path. Positive values are capped at PI.
     /// Panics if a positive distance is requested on the plane.
     pub fn new(set: GeometrySet<S>, max_distance: f64, options: CovererOptions) -> Self {
-        Self::new_with_walk(set, max_distance, options, DistanceWalk::Flood)
-    }
-
-    /// Select the distance walk. The occupied walk can accept a whole
-    /// range through the document id file.
-    pub fn new_with_walk(
-        set: GeometrySet<S>,
-        max_distance: f64,
-        _options: CovererOptions,
-        walk: DistanceWalk,
-    ) -> Self {
-        if S::DIMENSIONS == 2 {
-            assert!(
-                !(max_distance > 0.0),
-                "positive planar distance is not implemented"
-            );
-        }
-        let plane = PlaneQuery::prepare(&set);
-        let query_index = if plane.is_some() {
-            ShapeIndex::default()
-        } else {
-            Clipper::new(ClipOptions::default()).build(std::slice::from_ref(&set))
-        };
-        let mut edges = Vec::new();
-        let mut edge_ids = Vec::new();
-        for (member_id, member) in set.members.iter().enumerate() {
-            let mut ids = vec![u32::MAX; member.vertices.len()];
-            for ring in member.ring_offsets.windows(2) {
-                let start = ring[0];
-                let end = ring[1];
-                let edge_end = if end == start + 1 {
-                    end
-                } else {
-                    end.saturating_sub(1)
-                };
-                for edge in start..edge_end {
-                    ids[edge] = edges.len() as u32;
-                    edges.push((member_id as u32, edge as u32));
-                }
-            }
-            edge_ids.push(ids);
-        }
-        let query_edges = QueryEdgeProvider { set };
-        let max_distance = (max_distance > 0.0)
-            .then(|| S1ChordAngle::from_radians(max_distance.min(std::f64::consts::PI)));
-        let mut boundary = None;
-        let mut query_tree = None;
-        let mut query_balls = Vec::new();
-        if let Some(distance) = max_distance {
+        if max_distance > 0.0 {
             assert_eq!(
                 S::DIMENSIONS,
                 3,
                 "positive planar distance is not implemented"
             );
-            let seeds: Vec<_> = query_index
-                .cells
-                .iter()
-                .map(|cell| {
-                    let ids = cell
-                        .shapes
-                        .iter()
-                        .flat_map(|shape| {
-                            let member = shape.geometry_id.1 as usize;
-                            let ids = &edge_ids[member];
-                            shape
-                                .edge_indices
-                                .iter()
-                                .map(move |&edge| ids[edge as usize])
-                        })
-                        .collect();
-                    (cell.cell_id, ids)
-                })
-                .collect();
-            let get_edge = |id: u32| {
-                let (member, edge) = edges[id as usize];
-                query_edges.get_edge((0, member), edge)
-            };
-            match walk {
-                DistanceWalk::Flood => {
-                    boundary = Some(DistanceBoundary::build::<S>(distance, seeds, &get_edge));
-                }
-                DistanceWalk::Occupied => {
-                    query_tree = Some(QueryTree::build::<S>(seeds, &get_edge));
-                    let discovery = discovery_distance(distance);
-                    query_balls = (0..edges.len())
-                        .map(|id| {
-                            let (a, b) = get_edge(id as u32);
-                            EdgeBall::new(xyz(&a), xyz(&b)).expanded(discovery)
-                        })
-                        .collect();
-                }
-            }
         }
+        let intersects = Intersects::new(set, options);
+        let band = (max_distance > 0.0).then(|| {
+            let distance = S1ChordAngle::from_radians(max_distance.min(std::f64::consts::PI));
+            Band::new(&intersects, distance)
+        });
         Self {
-            plane,
-            query_index,
-            query_edges,
-            edges,
-            edge_ids,
-            query_balls,
-            boundary,
-            query_tree,
-            max_distance,
+            intersects,
+            band,
             first_only: false,
-            leaf_precheck: true,
         }
     }
 
     /// Build a distance query that stops after the first matching document.
     pub fn any_within(set: GeometrySet<S>, max_distance: f64, options: CovererOptions) -> Self {
-        Self::any_within_with_walk(set, max_distance, options, DistanceWalk::Flood)
-    }
-
-    /// First-witness semantics with an explicitly selected traversal.
-    pub fn any_within_with_walk(
-        set: GeometrySet<S>,
-        max_distance: f64,
-        options: CovererOptions,
-        walk: DistanceWalk,
-    ) -> Self {
-        let mut query = Self::new_with_walk(set, max_distance, options, walk);
+        let mut query = Self::new(set, max_distance, options);
         query.first_only = true;
         query
-    }
-
-    /// Experimental control: omit the occupied singleton's early all-settled
-    /// probe. Accepted/ambiguous ranges still use the ordinary mask and exact
-    /// geometry path. No result is inferred from skipping this optimization.
-    pub fn without_leaf_precheck(mut self) -> Self {
-        self.leaf_precheck = false;
-        self
-    }
-
-    fn edge(&self, id: u32) -> (S::Point, S::Point) {
-        let (member, edge) = self.edges[id as usize];
-        self.query_edges.get_edge((0, member), edge)
-    }
-
-    fn member_contains(&self, member: u32, point: &S::Point) -> bool {
-        self.query_edges.set.members[member as usize].closed
-            && index_contains_point::<S, _>(
-                &self.query_index,
-                &self.query_edges,
-                (0, member),
-                point,
-            )
-    }
-
-    fn contains(&self, point: &S::Point) -> bool {
-        (0..self.query_edges.set.members.len() as u32)
-            .any(|member| self.member_contains(member, point))
     }
 
     /// Search one segment. Deleted geometry may still be present in the spatial files.
@@ -498,66 +364,58 @@ impl<S: Surface> Distance<S> {
         self.search_inner::<true, false>(reader, terms_filter, edge_resolver, max_doc, stats)
     }
 
-    /// Experiment: on an Occupied First query, seek a positive witness before
-    /// testing whether a complete stored polygon contains a query vertex.
-    /// A walk miss is not a negative proof; the complete containment pass remains.
-    /// A different eligible witness can be returned. Do not use for All searches.
+    /// Search for a positive-distance first witness before checking whether a
+    /// complete stored polygon contains the query. A missed walk is not a
+    /// negative proof, so the complete containment pass remains as fallback.
     ///
     /// # Panics
-    /// Requires a positive-distance, Occupied, first-witness query.
+    /// Requires a positive-distance query built with [`Self::any_within`].
     pub fn search_occupied_first_walk<'a>(
         &self,
         reader: &'a CellIndexReader<'a>,
-        filter: Option<&BitSet>,
-        edges: &mut EdgeResolver<'a, S>,
+        terms_filter: Option<&BitSet>,
+        edge_resolver: &mut EdgeResolver<'a, S>,
         max_doc: u32,
     ) -> BitSet {
-        assert!(self.first_only && self.query_tree.is_some());
+        assert!(self.first_only && self.band.is_some());
         self.search_inner::<false, true>(
             reader,
-            filter,
-            edges,
+            terms_filter,
+            edge_resolver,
             max_doc,
             &mut DistanceStats::default(),
         )
     }
 
-    /// Diagnostic counterpart to [Self::search_occupied_first_walk].
+    /// Diagnostic counterpart to [`Self::search_occupied_first_walk`].
     ///
     /// # Panics
-    /// Requires a positive-distance, Occupied, first-witness query.
+    /// Requires a positive-distance query built with [`Self::any_within`].
     pub fn search_occupied_first_walk_with_stats<'a>(
         &self,
         reader: &'a CellIndexReader<'a>,
-        filter: Option<&BitSet>,
-        edges: &mut EdgeResolver<'a, S>,
+        terms_filter: Option<&BitSet>,
+        edge_resolver: &mut EdgeResolver<'a, S>,
         max_doc: u32,
         stats: &mut DistanceStats,
     ) -> BitSet {
-        assert!(self.first_only && self.query_tree.is_some());
+        assert!(self.first_only && self.band.is_some());
         *stats = DistanceStats::default();
-        self.search_inner::<true, true>(reader, filter, edges, max_doc, stats)
-    }
-
-    /// Uniform boundary level and seed count, when positive distance uses the flood.
-    pub fn flood_cover(&self) -> Option<(i32, usize)> {
-        self.boundary
-            .as_ref()
-            .map(|boundary| (boundary.level, boundary.cells.len()))
+        self.search_inner::<true, true>(reader, terms_filter, edge_resolver, max_doc, stats)
     }
 
     /// Number of cells in the adaptive Sphere query index, including interior cells.
     pub fn query_cell_count(&self) -> usize {
-        self.query_index.cells.len()
+        self.intersects.query_index.cells.len()
     }
 
     pub fn query_tree_node_count(&self) -> Option<usize> {
-        self.query_tree.as_ref().map(QueryTree::node_count)
+        self.band.as_ref().map(|band| band.tree.node_count())
     }
 
     /// Query boundary leaves by cell level, excluding edge-free interior cells.
     pub fn query_leaf_levels(&self) -> Option<&[u64; 31]> {
-        self.query_tree.as_ref().map(|tree| &tree.leaf_levels)
+        self.band.as_ref().map(|band| &band.tree.leaf_levels)
     }
 
     fn search_inner<'a, const RECORD: bool, const WITNESS_WALK_FIRST: bool>(
@@ -568,297 +426,87 @@ impl<S: Surface> Distance<S> {
         max_doc: u32,
         stats: &mut DistanceStats,
     ) -> BitSet {
-        if let Some(plane) = &self.plane {
-            return plane.search(
+        let Some(band) = &self.band else {
+            let started = RECORD.then(Instant::now);
+            let hits = self.intersects.search_inner(
                 reader,
                 terms_filter,
                 edge_resolver,
                 max_doc,
-                Predicate::Intersects,
                 self.first_only,
             );
-        }
-        let geometry_count = edge_resolver.geometry_count(0);
-        let mut matches = Matches {
-            seen: BitSet::with_max_value(geometry_count),
-            containment_tested: BitSet::with_max_value(geometry_count),
-            doc_ids: BitSet::with_max_value(max_doc),
+            stats.intersects_elapsed = started.map(|start| start.elapsed());
+            return hits;
         };
         if reader.cell_count() == 0 || terms_filter.is_some_and(|filter| filter.len() == 0) {
-            return matches.doc_ids;
+            return BitSet::with_max_value(max_doc);
         }
-
-        let mut walk =
-            |tree: &QueryTree, matches: &mut Matches, resolver: &mut EdgeResolver<'a, S>| {
+        let mut matches = Matches::new(edge_resolver.geometry_count(0), max_doc, terms_filter);
+        let mut find_containers =
+            |matches: &mut Matches<'_>, resolver: &mut EdgeResolver<'a, S>| {
                 let started = RECORD.then(Instant::now);
-                self.occupied_walk::<RECORD>(
-                    tree,
+                let stop = self.intersects.find_containers::<RECORD>(
                     reader,
-                    terms_filter,
                     resolver,
                     matches,
-                    &mut stats.occupied,
+                    self.first_only,
+                    &mut stats.containment,
                 );
                 if let Some(started) = started {
-                    stats.occupied.elapsed = started.elapsed();
+                    stats.containment.elapsed = started.elapsed();
                 }
+                stop
             };
 
-        // A polygon query can accept interior ranges and settle large stored
-        // polygons without reading their rings. Only the experimental First
-        // entry points defer containment for arbitrary input kinds. A missed
-        // walk has not disproved containment in the other direction.
-        let walk_first = self.query_tree.as_ref().filter(|_| {
-            (WITNESS_WALK_FIRST && self.first_only)
-                || (!self.first_only
-                    && self
-                        .query_edges
-                        .set
-                        .members
-                        .iter()
-                        .all(|member| member.closed))
-        });
-        if let Some(tree) = walk_first {
-            walk(tree, &mut matches, edge_resolver);
-            if WITNESS_WALK_FIRST && self.first_only && matches.doc_ids.len() != 0 {
-                return matches.doc_ids;
-            }
-        }
-        let walked = walk_first.is_some();
-
-        let started = RECORD.then(Instant::now);
-        // A candidate containing a query component need not have an edge in the query region.
-        for member in &self.query_edges.set.members {
-            let Some(query_vertex) = member.vertices.first() else {
-                continue;
-            };
-            if RECORD {
-                stats.containment.point_lookups += 1;
-            }
-            if let Some(cell) = reader.find(S::cell_id_from_point(query_vertex)) {
-                if RECORD {
-                    stats.containment.stored_cells_opened += 1;
-                }
-                let center = S::cell_center(cell.cell_id);
-                for shape in &cell.shapes {
-                    if RECORD {
-                        stats.containment.clipped_shape_refs += 1;
-                    }
-                    let gid = shape.geometry_id.1;
-                    if matches.seen.contains(gid) {
-                        if RECORD {
-                            stats.containment.seen_skips += 1;
-                        }
-                        continue;
-                    }
-                    if RECORD {
-                        stats.containment.document_lookups += 1;
-                    }
-                    let doc_id = edge_resolver.doc_id_for(shape.geometry_id);
-                    if terms_filter.is_some_and(|filter| !filter.contains(doc_id)) {
-                        if RECORD {
-                            stats.containment.filtered_skips += 1;
-                        }
-                        matches.seen.insert(gid);
-                        continue;
-                    }
-                    // Bulk matches set the document bit without marking individual members.
-                    if walked && matches.doc_ids.contains(doc_id) {
-                        if RECORD {
-                            stats.containment.settled_document_skips += 1;
-                        }
-                        matches.seen.insert(gid);
-                        continue;
-                    }
-                    if RECORD {
-                        stats.containment.geometry_locates += 1;
-                    }
-                    let located = edge_resolver.locate(shape.geometry_id);
-                    if !located.closed {
-                        continue;
-                    }
-                    let inside = if self.max_distance.is_none() || self.query_tree.is_some() {
-                        // Use complete stored rings rather than a clipped cell's interior state.
-                        if RECORD {
-                            stats.containment.complete_member_contains_tests += 1;
-                        }
-                        located.contains_point(query_vertex)
-                    } else {
-                        let mut inside = shape.contains_center;
-                        let mut crosser = S::EdgeCrosser::new(&center, query_vertex);
-                        for &edge in &shape.edge_indices {
-                            if RECORD {
-                                stats.containment.containment_edges += 1;
-                                stats.containment.stored_edge_fetches += 1;
-                            }
-                            let (a, b) = located.edge(edge);
-                            inside ^= crosser.edge_or_vertex_crossing_two(&a, &b);
-                        }
-                        inside
-                    };
-                    if inside {
-                        matches.seen.insert(gid);
-                        if RECORD && !matches.doc_ids.contains(located.doc_id) {
-                            stats.containment.documents_added += 1;
-                        }
-                        matches.doc_ids.insert(located.doc_id);
-                        if self.first_only {
-                            if let Some(started) = started {
-                                stats.containment.elapsed = started.elapsed();
-                            }
-                            return matches.doc_ids;
-                        }
-                    }
-                }
-            } else if RECORD {
-                stats.containment.empty_lookups += 1;
-            }
-        }
-        if let Some(started) = started {
-            stats.containment.elapsed = started.elapsed();
-        }
-        if let Some(tree) = &self.query_tree {
-            if !walked {
-                walk(tree, &mut matches, edge_resolver);
-            }
+        // A polygon query can settle large stored polygons by accepting
+        // interior ranges before we have to read the complete rings.
+        let walk_first = (WITNESS_WALK_FIRST && self.first_only)
+            || (!self.first_only
+                && self
+                    .intersects
+                    .query_edges
+                    .set
+                    .members
+                    .iter()
+                    .all(|member| member.closed));
+        if !walk_first && find_containers(&mut matches, edge_resolver) {
             return matches.doc_ids;
         }
-
         let started = RECORD.then(Instant::now);
-        // Keep covering entries separate for each member. Counting crossings across members
-        // together would exclude points inside two overlapping polygons.
-        let mut heap = BinaryHeap::new();
-        for cell in &self.query_index.cells {
-            if RECORD {
-                stats.covering.range_lookups += 1;
-            }
-            let (start, end) = reader.range_for_cell(cell.cell_id, 0, reader.cell_count());
-            if start == end {
-                if RECORD {
-                    stats.covering.empty_lookups += 1;
-                }
-                continue;
-            }
-            for shape in &cell.shapes {
-                let member = shape.geometry_id.1;
-                heap.push((
-                    CoveringCell {
-                        pcell: S2PaddedCell::<S>::new(cell.cell_id, S::CELL_PADDING),
-                        query_edges: shape
-                            .edge_indices
-                            .iter()
-                            .map(|&edge| self.edge_ids[member as usize][edge as usize])
-                            .collect(),
-                        contains_center: shape.contains_center,
-                        index_start: start,
-                        index_end: end,
-                        first_index_level: reader.cell_id_at(start).level(),
-                    },
-                    member,
-                ));
-            }
-        }
-
-        if RECORD {
-            stats.covering.queue_high_water = heap.len();
-        }
-        while let Some((entry, member)) = heap.pop() {
-            if RECORD {
-                stats.covering.queue_pops += 1;
-            }
-            if !entry.query_edges.is_empty() && entry.pcell.level() < entry.first_index_level {
-                let mut children =
-                    split_edges(&entry.pcell, &entry.query_edges, &|id| self.edge(id));
-                for pos in 0..4 {
-                    let (i, j) = entry.pcell.get_child_ij(pos);
-                    let pcell = S2PaddedCell::from_parent(&entry.pcell, i, j);
-                    if RECORD {
-                        stats.covering.range_lookups += 1;
-                    }
-                    let (start, end) =
-                        reader.range_for_cell(pcell.id(), entry.index_start, entry.index_end);
-                    if start == end {
-                        if RECORD {
-                            stats.covering.empty_lookups += 1;
-                        }
-                        continue;
-                    }
-                    let query_edges = std::mem::take(&mut children[i][j]);
-                    // A child can be inside the polygon even when its parent's center is outside.
-                    // Check the child's center before discarding a child without edges.
-                    let contains_center = self.member_contains(member, &pcell.get_center());
-                    if query_edges.is_empty() && !contains_center {
-                        continue;
-                    }
-                    heap.push((
-                        CoveringCell {
-                            pcell,
-                            query_edges,
-                            contains_center,
-                            index_start: start,
-                            index_end: end,
-                            first_index_level: reader.cell_id_at(start).level(),
-                        },
-                        member,
-                    ));
-                    if RECORD {
-                        stats.covering.queue_high_water =
-                            stats.covering.queue_high_water.max(heap.len());
-                    }
-                }
-            } else {
-                for pos in entry.index_start..entry.index_end {
-                    if self.visit_cell::<RECORD>(
-                        &reader.cell_at(pos),
-                        &entry.query_edges,
-                        terms_filter,
-                        edge_resolver,
-                        &mut matches,
-                        &mut stats.covering,
-                    ) {
-                        if let Some(started) = started {
-                            stats.covering.elapsed = started.elapsed();
-                        }
-                        return matches.doc_ids;
-                    }
-                }
-            }
-        }
-
+        self.occupied_walk::<RECORD>(
+            band,
+            reader,
+            edge_resolver,
+            &mut matches,
+            &mut stats.occupied,
+        );
         if let Some(started) = started {
-            stats.covering.elapsed = started.elapsed();
+            stats.occupied.elapsed = started.elapsed();
         }
-        if let Some(boundary) = &self.boundary {
-            let started = RECORD.then(Instant::now);
-            self.flood_fill::<RECORD>(
-                boundary,
-                reader,
-                terms_filter,
-                edge_resolver,
-                &mut matches,
-                &mut stats.flood,
-            );
-            if let Some(started) = started {
-                stats.flood.elapsed = started.elapsed();
-            }
+        if WITNESS_WALK_FIRST && self.first_only && matches.doc_ids.len() != 0 {
+            return matches.doc_ids;
+        }
+        if walk_first {
+            find_containers(&mut matches, edge_resolver);
         }
         matches.doc_ids
     }
 
     fn occupied_walk<'a, const RECORD: bool>(
         &self,
-        tree: &QueryTree,
+        band: &Band,
         reader: &'a CellIndexReader<'a>,
-        terms_filter: Option<&BitSet>,
         edge_resolver: &mut EdgeResolver<'a, S>,
-        matches: &mut Matches,
+        matches: &mut Matches<'_>,
         stats: &mut DistancePhaseStats,
     ) {
+        let tree = &band.tree;
         if tree.roots.nodes.is_empty() {
             return;
         }
-        let bounds = Bounds::new(self.max_distance.unwrap());
+        let bounds = Bounds::new(band.distance);
         let has_polygons = self
+            .intersects
             .query_edges
             .set
             .members
@@ -878,7 +526,6 @@ impl<S: Surface> Distance<S> {
                     end,
                     range_cell(reader, start, end),
                     tree.roots.clone(),
-                    true,
                 ));
             } else if RECORD {
                 stats.empty_lookups += 1;
@@ -888,25 +535,17 @@ impl<S: Surface> Distance<S> {
             stats.queue_high_water = pending.len();
         }
         let get_edge = |id| {
-            let (a, b) = self.edge(id);
+            let (a, b) = band.edge(&self.intersects, id);
             (xyz(&a), xyz(&b))
         };
         let mut query_edges = Vec::new();
-        while let Some((start, end, cell, query_nodes, is_root)) = pending.pop() {
+        while let Some((start, end, cell, query_nodes)) = pending.pop() {
             if RECORD {
                 stats.queue_pops += 1;
             }
             let singleton = end - start == 1;
             let mut leaf = None;
-            if RECORD && is_root {
-                stats.occupied_roots_visited += 1;
-            }
-            let before = if RECORD {
-                stats.precheck_sidecar_refs
-            } else {
-                0
-            };
-            if singleton && self.leaf_precheck {
+            if singleton {
                 if RECORD {
                     stats.leaf_prechecks += 1;
                 }
@@ -933,7 +572,9 @@ impl<S: Surface> Distance<S> {
                         if RECORD {
                             stats.precheck_sidecar_refs += 1;
                         }
-                        settled = terms_filter.is_some_and(|filter| !filter.contains(doc_id))
+                        settled = matches
+                            .terms_filter
+                            .is_some_and(|filter| !filter.contains(doc_id))
                             || matches.doc_ids.contains(doc_id);
                         settled
                     });
@@ -953,22 +594,14 @@ impl<S: Surface> Distance<S> {
             let Decision::Retain(retained) = decision else {
                 let interior = matches!(decision, Decision::BeyondBoundary);
                 if interior {
-                    // No query edge can reach the padded range. The center
-                    // tells us which side of the boundary the range is on.
+                    // No query edge can reach the padded range. Its center
+                    // and every supported listing are on the same side.
                     if RECORD && has_polygons {
                         stats.interior_tests += 1;
                     }
-                    if !has_polygons || !self.contains(&S::cell_center(cell)) {
+                    if !has_polygons || !self.intersects.contains_point(&S::cell_center(cell)) {
                         if RECORD {
                             stats.boundary_rejected_ranges += 1;
-                            stats.occupied_roots_rejected += u64::from(is_root);
-                            if leaf.is_some() {
-                                stats.rejected_after_leaf_decode += 1;
-                            } else if stats.precheck_sidecar_refs != before {
-                                stats.rejected_after_sidecar += 1;
-                            } else {
-                                stats.rejected_without_payload += 1;
-                            }
                             stats.rejected_positions += u64::from(end - start);
                             stats.rejected_range_levels[cell.level() as usize] += 1;
                             stats.rejected_leaves += u64::from(singleton);
@@ -987,7 +620,6 @@ impl<S: Surface> Distance<S> {
                     reader,
                     start..end,
                     leaf.as_ref(),
-                    terms_filter,
                     edge_resolver,
                     matches,
                     stats,
@@ -1014,9 +646,9 @@ impl<S: Surface> Distance<S> {
                 }
                 tree.edge_ids(&retained.nodes, &mut query_edges);
                 if self.visit_cell::<RECORD>(
+                    band,
                     stored,
                     &query_edges,
-                    terms_filter,
                     edge_resolver,
                     matches,
                     stats,
@@ -1033,7 +665,7 @@ impl<S: Surface> Distance<S> {
                         assert!(child_end - child_start < end - start);
                         let child_cell = range_cell(reader, child_start, child_end);
                         assert!(cell.child(pos as i32).contains(child_cell));
-                        pending.push((child_start, child_end, child_cell, retained.clone(), false));
+                        pending.push((child_start, child_end, child_cell, retained.clone()));
                     } else if RECORD {
                         stats.empty_lookups += 1;
                     }
@@ -1053,20 +685,28 @@ impl<S: Surface> Distance<S> {
         reader: &'a CellIndexReader<'a>,
         range: std::ops::Range<u32>,
         leaf: Option<&ShapeCell>,
-        terms_filter: Option<&BitSet>,
         edge_resolver: &EdgeResolver<'a, S>,
-        matches: &mut Matches,
+        matches: &mut Matches<'_>,
         stats: &mut DistancePhaseStats,
     ) -> bool {
         // The sidecar names documents, not geometries. Leave the geometry
         // bits alone on both paths. A later visit checks the document bit
         // before locating the geometry.
         if !self.first_only && reader.has_doc_ids() {
-            accept_doc_range::<RECORD>(reader, range, terms_filter, &mut matches.doc_ids, stats);
+            accept_doc_range::<RECORD>(
+                reader,
+                range,
+                matches.terms_filter,
+                &mut matches.doc_ids,
+                stats,
+            );
             return false;
         }
         let mut admit = |doc_id, stats: &mut DistancePhaseStats| {
-            if terms_filter.is_some_and(|filter| !filter.contains(doc_id)) {
+            if matches
+                .terms_filter
+                .is_some_and(|filter| !filter.contains(doc_id))
+            {
                 if RECORD {
                     stats.bulk_filtered_skips += 1;
                 }
@@ -1126,49 +766,27 @@ impl<S: Surface> Distance<S> {
     }
 
     /// Check candidate geometries for containment or an edge pair within the requested distance.
-    /// A stored cell may extend beyond the flood cell, so overlap alone cannot establish a match.
-    /// A failed check leaves the geometry eligible for later cells with different edge pairs.
     fn visit_cell<'a, const RECORD: bool>(
         &self,
+        band: &Band,
         cell: &ShapeCell,
         query_edges: &[u32],
-        terms_filter: Option<&BitSet>,
         edge_resolver: &mut EdgeResolver<'a, S>,
-        matches: &mut Matches,
+        matches: &mut Matches<'_>,
         stats: &mut DistancePhaseStats,
     ) -> bool {
         if RECORD {
             stats.stored_cells_opened += 1;
         }
         for clipped in &cell.shapes {
-            if RECORD {
-                stats.clipped_shape_refs += 1;
-            }
+            let Some(doc_id) = matches.candidate(
+                clipped.geometry_id,
+                edge_resolver,
+                RECORD.then_some(&mut stats.candidates),
+            ) else {
+                continue;
+            };
             let gid = clipped.geometry_id.1;
-            if matches.seen.contains(gid) {
-                if RECORD {
-                    stats.seen_skips += 1;
-                }
-                continue;
-            }
-            if RECORD {
-                stats.document_lookups += 1;
-            }
-            let doc_id = edge_resolver.doc_id_for(clipped.geometry_id);
-            if terms_filter.is_some_and(|filter| !filter.contains(doc_id)) {
-                if RECORD {
-                    stats.filtered_skips += 1;
-                }
-                matches.seen.insert(gid);
-                continue;
-            }
-            if matches.doc_ids.contains(doc_id) {
-                if RECORD {
-                    stats.settled_document_skips += 1;
-                }
-                matches.seen.insert(gid);
-                continue;
-            }
             if RECORD {
                 stats.geometry_locates += 1;
             }
@@ -1183,7 +801,7 @@ impl<S: Surface> Distance<S> {
                 if RECORD {
                     stats.query_contains_tests += 1;
                 }
-                found = self.contains(&located.vertex(0));
+                found = self.intersects.contains_point(&located.vertex(0));
             }
             if !found {
                 'pairs: for &candidate_edge in &clipped.edge_indices {
@@ -1191,27 +809,20 @@ impl<S: Surface> Distance<S> {
                         stats.stored_edge_fetches += 1;
                     }
                     let (a, b) = located.edge(candidate_edge);
-                    let stored_ball =
-                        (!self.query_balls.is_empty()).then(|| EdgeBall::new(xyz(&a), xyz(&b)));
+                    let stored_ball = EdgeBall::new(xyz(&a), xyz(&b));
                     let edge = S2EdgeCrosser::new(&xyz(&a), &xyz(&b));
                     for &query_edge in query_edges {
-                        if let Some(ball) = &stored_ball {
-                            if ball.disjoint(&self.query_balls[query_edge as usize]) {
-                                if RECORD {
-                                    stats.edge_bound_skips += 1;
-                                }
-                                continue;
+                        if stored_ball.disjoint(&band.balls[query_edge as usize]) {
+                            if RECORD {
+                                stats.edge_bound_skips += 1;
                             }
+                            continue;
                         }
                         if RECORD {
                             stats.edge_pairs += 1;
                         }
-                        let (c, d) = self.edge(query_edge);
-                        found = if let Some(limit) = self.max_distance {
-                            edge_pair_within(&edge, &xyz(&c), &xyz(&d), limit)
-                        } else {
-                            edge.intersects(&xyz(&c), &xyz(&d))
-                        };
+                        let (c, d) = band.edge(&self.intersects, query_edge);
+                        found = edge_pair_within(&edge, &xyz(&c), &xyz(&d), band.distance);
                         if found {
                             break 'pairs;
                         }
@@ -1220,120 +831,16 @@ impl<S: Surface> Distance<S> {
             }
             if found {
                 matches.seen.insert(gid);
-                if RECORD && !matches.doc_ids.contains(located.doc_id) {
+                if RECORD {
                     stats.documents_added += 1;
                 }
-                matches.doc_ids.insert(located.doc_id);
+                matches.doc_ids.insert(doc_id);
                 if self.first_only {
                     return true;
                 }
             }
         }
         false
-    }
-
-    fn flood_fill<'a, const RECORD: bool>(
-        &self,
-        boundary: &DistanceBoundary,
-        reader: &'a CellIndexReader<'a>,
-        terms_filter: Option<&BitSet>,
-        edge_resolver: &mut EdgeResolver<'a, S>,
-        matches: &mut Matches,
-        stats: &mut DistancePhaseStats,
-    ) {
-        let mut visited = HashSet::new();
-        let mut heap = BinaryHeap::new();
-        for &cell_id in &boundary.cells {
-            visited.insert(cell_id);
-            heap.push(SweepEntry {
-                chord_to_nearest: 0.0,
-                cell_id,
-                search_threshold: boundary.search_threshold::<S>(cell_id),
-            });
-        }
-        let mut query_edges = Vec::new();
-        if RECORD {
-            stats.queue_high_water = heap.len();
-        }
-        while let Some(sweep) = heap.pop() {
-            if RECORD {
-                stats.queue_pops += 1;
-            }
-            let center = xyz(&S::cell_center(sweep.cell_id));
-            let threshold = sweep.search_threshold;
-            if RECORD {
-                stats.range_lookups += 1;
-            }
-            let (start, end) = reader.range_for_cell(sweep.cell_id, 0, reader.cell_count());
-            if start != end {
-                query_edges.clear();
-                if RECORD {
-                    stats.kd_within_calls += 1;
-                }
-                boundary
-                    .tree
-                    .search_within(&center, threshold, &mut |edges| {
-                        query_edges.extend_from_slice(edges);
-                        true
-                    });
-                query_edges.sort_unstable();
-                query_edges.dedup();
-                for pos in start..end {
-                    if self.visit_cell::<RECORD>(
-                        &reader.cell_at(pos),
-                        &query_edges,
-                        terms_filter,
-                        edge_resolver,
-                        matches,
-                        stats,
-                    ) {
-                        return;
-                    }
-                }
-            } else if RECORD {
-                stats.empty_lookups += 1;
-            }
-
-            // A shortest arc from the query to a point within D stays within D along its length.
-            // Every grid cell on that arc passes the distance bound, so the flood can reach it.
-            // The four edge neighbors maintain connectivity across cube faces. Wrapped diagonals
-            // may add extra cells at cube corners; visit_cell still checks their geometry.
-            let (_, i, j, _) = sweep.cell_id.to_face_ij_orientation();
-            let size = S2CellId::size_ij_for_level(boundary.level);
-            for di in -1i32..=1 {
-                for dj in -1i32..=1 {
-                    if di == 0 && dj == 0 {
-                        continue;
-                    }
-                    let neighbor = S2CellId::from_face_ij_wrap(
-                        sweep.cell_id.face(),
-                        i + di * size,
-                        j + dj * size,
-                    )
-                    .parent(boundary.level);
-                    if !visited.insert(neighbor) {
-                        continue;
-                    }
-                    let center = xyz(&S::cell_center(neighbor));
-                    if RECORD {
-                        stats.kd_nearest_calls += 1;
-                    }
-                    if let Some((chord, _)) = boundary.tree.nearest(&center) {
-                        let search_threshold = boundary.search_threshold::<S>(neighbor);
-                        if chord <= search_threshold {
-                            heap.push(SweepEntry {
-                                chord_to_nearest: chord,
-                                cell_id: neighbor,
-                                search_threshold,
-                            });
-                            if RECORD {
-                                stats.queue_high_water = stats.queue_high_water.max(heap.len());
-                            }
-                        }
-                    }
-                }
-            }
-        }
     }
 }
 
