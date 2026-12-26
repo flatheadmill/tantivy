@@ -193,6 +193,8 @@ mod tests {
     use crate::schema::{Field, FieldType, Schema, STORED, TEXT};
     use crate::{Index, IndexWriter, TantivyDocument};
 
+    mod retained;
+
     const MARKER: u32 = 0xDEADBEEF;
 
     /// A simple plugin that writes a fixed marker to a custom file, and — when the schema
@@ -535,6 +537,10 @@ mod tests {
             .register_plugin(Arc::new(MarkerPlugin))
             .create_in_ram()?;
 
+        assert!(matches!(
+            index.reader(),
+            Err(TantivyError::ConflictingPlugins(_))
+        ));
         let err = index
             .writer_with_num_threads::<crate::TantivyDocument>(1, 15_000_000)
             .err()
@@ -602,7 +608,7 @@ mod tests {
 
         // The temp store (`store.temp`) and delete bitset (`del`) are not owned by any
         // plugin, so a custom plugin claiming one would contend for the reserved file.
-        for reserved in ["temp", "store.temp", "del"] {
+        for reserved in ["temp", "store.temp", "del", "term"] {
             let mut schema_builder = Schema::builder();
             schema_builder.add_text_field("text", TEXT | STORED);
             let index = Index::builder()
@@ -610,6 +616,10 @@ mod tests {
                 .register_plugin(Arc::new(ReservedExtPlugin(reserved)))
                 .create_in_ram()?;
 
+            assert!(matches!(
+                index.reader(),
+                Err(TantivyError::ConflictingPlugins(_))
+            ));
             let err = index
                 .writer_with_num_threads::<crate::TantivyDocument>(1, 15_000_000)
                 .err()
