@@ -158,3 +158,41 @@ fn captured_components_survive_unlink_before_finish() -> crate::Result<()> {
     assert!(legacy.open_read(marker).is_err());
     Ok(())
 }
+
+#[test]
+fn unqueried_searcher_retains_plugin_files_across_merge() -> crate::Result<()> {
+    let (index, plugin) = fixture()?;
+    let mut writer: IndexWriter = index.writer_with_num_threads(1, 15_000_000)?;
+    writer.set_merge_policy(Box::new(crate::indexer::NoMergePolicy));
+    writer.add_document(TantivyDocument::default())?;
+    writer.commit()?;
+    let ids = index.searchable_segment_ids()?;
+    assert_eq!(ids.len(), 2);
+    let old = index
+        .reader_builder()
+        .reload_policy(ReloadPolicy::Manual)
+        .try_into()?
+        .searcher();
+    writer.merge(&ids).wait()?;
+    let gc = writer.garbage_collect_files().wait()?;
+    assert!(gc.failed_to_delete_files.is_empty());
+    writer.wait_merging_threads()?;
+
+    for id in ids {
+        let path = format!("{}.marker", id.uuid_string());
+        assert!(!plugin.directory.exists(path.as_ref())?);
+    }
+    assert_eq!(old.segment_readers().len(), 2);
+    for reader in old.segment_readers() {
+        assert_eq!(reader.plugin_reader::<u32>("marker")?, Some(&MARKER));
+        let file = reader.open_read(SegmentComponent::Custom("marker".to_owned()))?;
+        assert_eq!(&*file.read_bytes()?, &MARKER.to_le_bytes());
+    }
+    let fresh = index.reader()?.searcher();
+    assert_eq!(fresh.segment_readers().len(), 1);
+    assert_eq!(
+        fresh.segment_reader(0).plugin_reader::<u32>("marker")?,
+        Some(&MARKER)
+    );
+    Ok(())
+}
